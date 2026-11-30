@@ -35,11 +35,13 @@ behaving the same way.
 
 - Changes are additive: a new field on `Config`, a new function next to the
   existing one. Never remove or change the signature of an exported symbol.
-  As in the [Go 1 compatibility promise](https://go.dev/doc/go1compat), unkeyed
-  literals of exported structs (`Config{a, b}`) are not covered; `go vet`
-  reports them. Adding a field is compatible as long as a comparable struct
-  stays comparable (no slice, map or func field), since callers may compare it
-  or use it as a map key; the API check reports lost comparability.
+  Compatibility follows the [Go 1 compatibility
+  promise](https://go.dev/doc/go1compat), including its exceptions: unkeyed
+  struct literals (`Config{a, b}`), which `go vet` reports, selector conflicts
+  through embedding, dot imports and `unsafe`. Adding a field is compatible as
+  long as a comparable struct stays comparable (no slice, map or func field),
+  since callers may compare it or use it as a map key; the API check reports
+  lost comparability.
 - **A change in behaviour is opt-in.** It is enabled through explicit
   configuration (a new `Config` field, option or function); the default stays
   as it was. This applies to bug fixes too when existing users may depend on
