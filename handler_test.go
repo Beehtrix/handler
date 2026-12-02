@@ -3,6 +3,7 @@ package handler_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
@@ -587,4 +588,114 @@ func TestHandler_RestoreRequestBody_FormLimits(t *testing.T) {
 			t.Fatalf("RootObjectFn saw %d bytes, want %d", seen, len(big))
 		}
 	})
+}
+
+type closeTracker struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeTracker) Close() error {
+	c.closed = true
+	return nil
+}
+
+func restoreSchema(t *testing.T) graphql.Schema {
+	t.Helper()
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{
+		Query: graphql.NewObject(graphql.ObjectConfig{
+			Name: "Query",
+			Fields: graphql.Fields{"a": &graphql.Field{
+				Type:    graphql.String,
+				Resolve: func(p graphql.ResolveParams) (interface{}, error) { return "x", nil },
+			}},
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schema
+}
+
+func TestHandler_RestoreRequestBody_KeepsOriginalCloser(t *testing.T) {
+	for _, tc := range []struct{ contentType, body string }{
+		{handler.ContentTypeJSON, `{"query":"{ a }"}`},
+		{handler.ContentTypeGraphQL, `{ a }`},
+		{handler.ContentTypeFormURLEncoded, `query=%7B+a+%7D`},
+	} {
+		t.Run(tc.contentType, func(t *testing.T) {
+			schema := restoreSchema(t)
+			orig := &closeTracker{Reader: strings.NewReader(tc.body)}
+			req := httptest.NewRequest("POST", "/graphql", nil)
+			req.Body = orig
+			req.Header.Set("Content-Type", tc.contentType)
+
+			h := handler.New(&handler.Config{
+				Schema:             &schema,
+				RestoreRequestBody: true,
+				RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
+					r.Body.Close()
+					return nil
+				},
+			})
+			executeTest(t, h, req)
+			if !orig.closed {
+				t.Fatal("closing the restored body did not close the original body")
+			}
+		})
+	}
+}
+
+func TestHandler_RestoreRequestBody_ReusesParsedForm(t *testing.T) {
+	schema := restoreSchema(t)
+	req := httptest.NewRequest("POST", "/graphql", strings.NewReader(`query=%7B+a+%7D`))
+	req.Header.Set("Content-Type", handler.ContentTypeFormURLEncoded)
+	if err := req.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+
+	h := handler.New(&handler.Config{Schema: &schema, RestoreRequestBody: true})
+	result, resp := executeTest(t, h, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("unexpected server response %v", resp.Code)
+	}
+	if len(result.Errors) != 0 || !reflect.DeepEqual(result.Data, map[string]interface{}{"a": "x"}) {
+		t.Fatalf("query from the already parsed form was not executed: %+v", result)
+	}
+}
+
+func TestHandler_RestoreRequestBody_PopulatesForm(t *testing.T) {
+	schema := restoreSchema(t)
+	req := httptest.NewRequest("POST", "/graphql?token=url&only=q", strings.NewReader(`query=%7B+a+%7D&token=body`))
+	req.Header.Set("Content-Type", handler.ContentTypeFormURLEncoded)
+
+	var token, only, postOnly string
+	var raw []byte
+	h := handler.New(&handler.Config{
+		Schema:             &schema,
+		RestoreRequestBody: true,
+		RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
+			token = r.FormValue("token")
+			only = r.FormValue("only")
+			postOnly = r.PostFormValue("only")
+			if r.PostFormValue("token") != "body" {
+				t.Errorf("PostFormValue(token) = %q, want body", r.PostFormValue("token"))
+			}
+			raw, _ = ioutil.ReadAll(r.Body)
+			return nil
+		},
+	})
+	executeTest(t, h, req)
+	if token != "body" {
+		t.Errorf("FormValue(token) = %q, want body (body takes precedence over URL)", token)
+	}
+	if only != "q" {
+		t.Errorf("FormValue(only) = %q, want q from the URL", only)
+	}
+	if postOnly != "" {
+		t.Errorf("PostFormValue(only) = %q, want empty", postOnly)
+	}
+	if string(raw) != `query=%7B+a+%7D&token=body` {
+		t.Errorf("restored body = %q", raw)
+	}
 }

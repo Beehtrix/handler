@@ -112,7 +112,7 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 	case ContentTypeGraphQL:
 		body, err := ioutil.ReadAll(r.Body)
 		if restoreBody {
-			r.Body = ioutil.NopCloser(bytes.NewReader(body))
+			r.Body = readCloser{bytes.NewReader(body), r.Body}
 		}
 		if err != nil {
 			return &RequestOptions{}
@@ -140,7 +140,7 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 		var opts RequestOptions
 		body, err := ioutil.ReadAll(r.Body)
 		if restoreBody {
-			r.Body = ioutil.NopCloser(bytes.NewReader(body))
+			r.Body = readCloser{bytes.NewReader(body), r.Body}
 		}
 		if err != nil {
 			return &opts
@@ -162,6 +162,13 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 // ParseForm, because ParseForm would see the replacement reader and apply its
 // default size limit to a body the caller may have limited differently.
 func formRequestOptions(r *http.Request) *RequestOptions {
+	if r.PostForm != nil {
+		// Already parsed, for example by middleware; the body is consumed.
+		if reqOpt := getFromForm(r.PostForm); reqOpt != nil {
+			return reqOpt
+		}
+		return &RequestOptions{}
+	}
 	var src io.Reader = r.Body
 	limited := !strings.HasSuffix(fmt.Sprintf("%T", r.Body), "maxBytesReader")
 	if limited {
@@ -174,7 +181,7 @@ func formRequestOptions(r *http.Request) *RequestOptions {
 		// Keep the unread rest of the body behind what was read.
 		r.Body = readCloser{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
 	} else {
-		r.Body = ioutil.NopCloser(bytes.NewReader(body))
+		r.Body = readCloser{bytes.NewReader(body), r.Body}
 	}
 	if err != nil {
 		return &RequestOptions{}
@@ -182,6 +189,17 @@ func formRequestOptions(r *http.Request) *RequestOptions {
 	values, err := url.ParseQuery(string(body))
 	if err != nil {
 		return &RequestOptions{}
+	}
+	// Leave the request as ParseForm would, so that FormValue and
+	// PostFormValue work without reading the restored body again. As in
+	// net/http, body values come before URL values in r.Form.
+	r.PostForm = values
+	r.Form = make(url.Values, len(values))
+	for k, v := range values {
+		r.Form[k] = append([]string(nil), v...)
+	}
+	for k, v := range r.URL.Query() {
+		r.Form[k] = append(r.Form[k], v...)
 	}
 	if reqOpt := getFromForm(values); reqOpt != nil {
 		return reqOpt
