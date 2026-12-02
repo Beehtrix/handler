@@ -3,7 +3,9 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"mime"
 	"net/http"
@@ -42,6 +44,8 @@ type Handler struct {
 	rootObjectFn     RootObjectFn
 	resultCallbackFn ResultCallbackFn
 	formatErrorFn    func(err error) gqlerrors.FormattedError
+
+	restoreRequestBody bool
 }
 
 type RequestOptions struct {
@@ -75,8 +79,18 @@ func getFromForm(values url.Values) *RequestOptions {
 	return nil
 }
 
+// maxFormSize is the limit net/http applies in ParseForm when the body is not
+// wrapped by http.MaxBytesReader.
+const maxFormSize = 10 << 20
+
 // RequestOptions Parses a http.Request into GraphQL request options struct
 func NewRequestOptions(r *http.Request) *RequestOptions {
+	return newRequestOptions(r, false)
+}
+
+// newRequestOptions parses r. With restoreBody set, r.Body is replaced by a
+// reader over the bytes that were consumed, so later readers see the full body.
+func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 	if reqOpt := getFromForm(r.URL.Query()); reqOpt != nil {
 		return reqOpt
 	}
@@ -97,23 +111,22 @@ func NewRequestOptions(r *http.Request) *RequestOptions {
 	switch contentType {
 	case ContentTypeGraphQL:
 		body, err := ioutil.ReadAll(r.Body)
+		if restoreBody {
+			r.Body = ioutil.NopCloser(bytes.NewReader(body))
+		}
 		if err != nil {
 			return &RequestOptions{}
 		}
-		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 		return &RequestOptions{
 			Query: string(body),
 		}
 	case ContentTypeFormURLEncoded:
-		body, err := ioutil.ReadAll(r.Body)
-		if err != nil {
-			return &RequestOptions{}
+		if restoreBody {
+			return formRequestOptions(r)
 		}
-		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 		if err := r.ParseForm(); err != nil {
 			return &RequestOptions{}
 		}
-		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 
 		if reqOpt := getFromForm(r.PostForm); reqOpt != nil {
 			return reqOpt
@@ -126,10 +139,12 @@ func NewRequestOptions(r *http.Request) *RequestOptions {
 	default:
 		var opts RequestOptions
 		body, err := ioutil.ReadAll(r.Body)
+		if restoreBody {
+			r.Body = ioutil.NopCloser(bytes.NewReader(body))
+		}
 		if err != nil {
 			return &opts
 		}
-		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 		err = json.Unmarshal(body, &opts)
 		if err != nil {
 			// Probably `variables` was sent as a string instead of an object.
@@ -142,11 +157,48 @@ func NewRequestOptions(r *http.Request) *RequestOptions {
 	}
 }
 
+// formRequestOptions parses a form-urlencoded POST body and leaves r.Body
+// readable from the start. It reads the body itself instead of calling
+// ParseForm, because ParseForm would see the replacement reader and apply its
+// default size limit to a body the caller may have limited differently.
+func formRequestOptions(r *http.Request) *RequestOptions {
+	var src io.Reader = r.Body
+	limited := !strings.HasSuffix(fmt.Sprintf("%T", r.Body), "maxBytesReader")
+	if limited {
+		// Without http.MaxBytesReader, ParseForm reads at most 10 MiB.
+		src = io.LimitReader(r.Body, maxFormSize+1)
+	}
+	body, err := ioutil.ReadAll(src)
+	if limited && err == nil && len(body) > maxFormSize {
+		err = errors.New("handler: form body too large")
+		// Keep the unread rest of the body behind what was read.
+		r.Body = readCloser{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+	} else {
+		r.Body = ioutil.NopCloser(bytes.NewReader(body))
+	}
+	if err != nil {
+		return &RequestOptions{}
+	}
+	values, err := url.ParseQuery(string(body))
+	if err != nil {
+		return &RequestOptions{}
+	}
+	if reqOpt := getFromForm(values); reqOpt != nil {
+		return reqOpt
+	}
+	return &RequestOptions{}
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
 // ContextHandler provides an entrypoint into executing graphQL queries with a
 // user-provided context.
 func (h *Handler) ContextHandler(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 	// get query
-	opts := NewRequestOptions(r)
+	opts := newRequestOptions(r, h.restoreRequestBody)
 
 	// execute graphql query
 	params := graphql.Params{
@@ -334,6 +386,11 @@ type Config struct {
 	RootObjectFn     RootObjectFn
 	ResultCallbackFn ResultCallbackFn
 	FormatErrorFn    func(err error) gqlerrors.FormattedError
+
+	// RestoreRequestBody leaves r.Body readable from the start after the
+	// handler has parsed the request, so RootObjectFn and the code around the
+	// handler can read the body. The default keeps the body consumed.
+	RestoreRequestBody bool
 }
 
 func NewConfig() *Config {
@@ -366,5 +423,7 @@ func New(p *Config) *Handler {
 		rootObjectFn:     p.RootObjectFn,
 		resultCallbackFn: p.ResultCallbackFn,
 		formatErrorFn:    p.FormatErrorFn,
+
+		restoreRequestBody: p.RestoreRequestBody,
 	}
 }
