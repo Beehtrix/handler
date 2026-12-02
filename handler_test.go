@@ -213,6 +213,84 @@ func TestHandler_BasicQuery_WithRootObjFn(t *testing.T) {
 	}
 }
 
+func TestHandler_RootObjectFn_CanReadBody(t *testing.T) {
+	echoQuery := graphql.NewObject(graphql.ObjectConfig{
+		Name: "Query",
+		Fields: graphql.Fields{
+			"body": &graphql.Field{
+				Name: "body",
+				Type: graphql.String,
+				Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+					rv := p.Info.RootValue.(map[string]interface{})
+					return rv["body"], nil
+				},
+			},
+		},
+	})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{
+		Query: echoQuery,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{
+			name:        "application/json",
+			contentType: handler.ContentTypeJSON,
+			body:        `{"query":"{ body }"}`,
+		},
+		{
+			name:        "application/graphql",
+			contentType: handler.ContentTypeGraphQL,
+			body:        `{ body }`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest("POST", "/graphql", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", tc.contentType)
+
+			h := handler.New(&handler.Config{
+				Schema: &schema,
+				Pretty: true,
+				RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
+					b, err := ioutil.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("RootObjectFn ReadAll: %v", err)
+						return nil
+					}
+					if got := string(b); got != tc.body {
+						t.Errorf("RootObjectFn body = %q, want %q", got, tc.body)
+					}
+					return map[string]interface{}{"body": string(b)}
+				},
+			})
+
+			expected := &graphql.Result{
+				Data: map[string]interface{}{
+					"body": tc.body,
+				},
+			}
+			result, resp := executeTest(t, h, req)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("unexpected server response %v", resp.Code)
+			}
+			if !reflect.DeepEqual(result, expected) {
+				t.Fatalf("wrong result, graphql result diff: %v", testutil.Diff(expected, result))
+			}
+		})
+	}
+}
+
 type customError struct {
 	message string
 }

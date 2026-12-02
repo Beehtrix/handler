@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,13 +96,20 @@ func NewRequestOptions(r *http.Request) *RequestOptions {
 		if err != nil {
 			return &RequestOptions{}
 		}
+		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 		return &RequestOptions{
 			Query: string(body),
 		}
 	case ContentTypeFormURLEncoded:
+		body, err := ioutil.ReadAll(r.Body)
+		if err != nil {
+			return &RequestOptions{}
+		}
+		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 		if err := r.ParseForm(); err != nil {
 			return &RequestOptions{}
 		}
+		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 
 		if reqOpt := getFromForm(r.PostForm); reqOpt != nil {
 			return reqOpt
@@ -117,6 +125,7 @@ func NewRequestOptions(r *http.Request) *RequestOptions {
 		if err != nil {
 			return &opts
 		}
+		r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 		err = json.Unmarshal(body, &opts)
 		if err != nil {
 			// Probably `variables` was sent as a string instead of an object.
