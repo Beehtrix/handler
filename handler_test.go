@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -25,7 +24,7 @@ func decodeResponse(t *testing.T, recorder *httptest.ResponseRecorder) *graphql.
 	// clone request body reader so that we can have a nicer error message
 	bodyString := ""
 	var target graphql.Result
-	if b, err := ioutil.ReadAll(recorder.Body); err == nil {
+	if b, err := io.ReadAll(recorder.Body); err == nil {
 		bodyString = string(b)
 	}
 	readerClone := strings.NewReader(bodyString)
@@ -240,7 +239,6 @@ func TestHandler_RootObjectFn_CanReadBody(t *testing.T) {
 		name        string
 		contentType string
 		body        string
-		noQuery     bool
 	}{
 		{
 			name:        "application/json",
@@ -252,17 +250,6 @@ func TestHandler_RootObjectFn_CanReadBody(t *testing.T) {
 			contentType: handler.ContentTypeGraphQL,
 			body:        `{ body }`,
 		},
-		{
-			name:        "application/x-www-form-urlencoded",
-			contentType: handler.ContentTypeFormURLEncoded,
-			body:        `query=%7B+body+%7D`,
-		},
-		{
-			name:        "malformed form",
-			contentType: handler.ContentTypeFormURLEncoded,
-			body:        `query=%zz`,
-			noQuery:     true,
-		},
 	}
 
 	for _, tc := range cases {
@@ -273,14 +260,12 @@ func TestHandler_RootObjectFn_CanReadBody(t *testing.T) {
 			}
 			req.Header.Set("Content-Type", tc.contentType)
 
-			called := false
 			h := handler.New(&handler.Config{
 				Schema:             &schema,
 				Pretty:             true,
 				RestoreRequestBody: true,
 				RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
-					called = true
-					b, err := ioutil.ReadAll(r.Body)
+					b, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Errorf("RootObjectFn ReadAll: %v", err)
 						return nil
@@ -296,17 +281,6 @@ func TestHandler_RootObjectFn_CanReadBody(t *testing.T) {
 				Data: map[string]interface{}{
 					"body": tc.body,
 				},
-			}
-			if tc.noQuery {
-				// The query cannot be parsed, but RootObjectFn still sees the body.
-				_, resp := executeTest(t, h, req)
-				if resp.Code != http.StatusBadRequest && resp.Code != http.StatusOK {
-					t.Fatalf("unexpected server response %v", resp.Code)
-				}
-				if !called {
-					t.Fatal("RootObjectFn was not called")
-				}
-				return
 			}
 			result, resp := executeTest(t, h, req)
 			if resp.Code != http.StatusOK {
@@ -517,7 +491,7 @@ func TestNewRequestOptions_BodyIsConsumedByDefault(t *testing.T) {
 		if got := handler.NewRequestOptions(req).Query; got == "" {
 			t.Fatalf("%s: query not parsed", tc.contentType)
 		}
-		rest, _ := ioutil.ReadAll(req.Body)
+		rest, _ := io.ReadAll(req.Body)
 		if len(rest) != 0 {
 			t.Fatalf("%s: body left %q, want it consumed as before", tc.contentType, rest)
 		}
@@ -525,70 +499,6 @@ func TestNewRequestOptions_BodyIsConsumedByDefault(t *testing.T) {
 			t.Fatalf("%s: second call returned %q, want empty options", tc.contentType, again)
 		}
 	}
-}
-
-func TestHandler_RestoreRequestBody_FormLimits(t *testing.T) {
-	schema, err := graphql.NewSchema(graphql.SchemaConfig{
-		Query: graphql.NewObject(graphql.ObjectConfig{
-			Name: "Query",
-			Fields: graphql.Fields{"a": &graphql.Field{
-				Type:    graphql.String,
-				Resolve: func(p graphql.ResolveParams) (interface{}, error) { return "x", nil },
-			}},
-		}),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	padding := strings.Repeat("p", 11<<20)
-	big := "query=%7Ba%7D&pad=" + padding
-
-	run := func(t *testing.T, limit int64) (code int, seen int) {
-		req := httptest.NewRequest("POST", "/graphql", strings.NewReader(big))
-		req.Header.Set("Content-Type", handler.ContentTypeFormURLEncoded)
-		w := httptest.NewRecorder()
-		if limit > 0 {
-			req.Body = http.MaxBytesReader(w, req.Body, limit)
-		}
-		h := handler.New(&handler.Config{
-			Schema:             &schema,
-			RestoreRequestBody: true,
-			RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
-				b, _ := ioutil.ReadAll(r.Body)
-				seen = len(b)
-				return nil
-			},
-		})
-		h.ServeHTTP(w, req)
-		return w.Code, seen
-	}
-
-	t.Run("explicit limit above 10 MiB is kept", func(t *testing.T) {
-		_, seen := run(t, 16<<20)
-		if seen != len(big) {
-			t.Fatalf("RootObjectFn saw %d bytes, want %d", seen, len(big))
-		}
-	})
-
-	t.Run("default limit still applies", func(t *testing.T) {
-		req := httptest.NewRequest("POST", "/graphql", strings.NewReader(big))
-		req.Header.Set("Content-Type", handler.ContentTypeFormURLEncoded)
-		opts := handler.NewRequestOptions(req)
-		if opts.Query != "" {
-			t.Fatalf("query %q parsed from a form over 10 MiB", opts.Query)
-		}
-	})
-
-	t.Run("a form over the default limit is rejected but the body is restored", func(t *testing.T) {
-		code, seen := run(t, 0)
-		if code == 0 {
-			t.Fatal("no response")
-		}
-		if seen != len(big) {
-			t.Fatalf("RootObjectFn saw %d bytes, want %d", seen, len(big))
-		}
-	})
 }
 
 type closeTracker struct {
@@ -622,7 +532,6 @@ func TestHandler_RestoreRequestBody_KeepsOriginalCloser(t *testing.T) {
 	for _, tc := range []struct{ contentType, body string }{
 		{handler.ContentTypeJSON, `{"query":"{ a }"}`},
 		{handler.ContentTypeGraphQL, `{ a }`},
-		{handler.ContentTypeFormURLEncoded, `query=%7B+a+%7D`},
 	} {
 		t.Run(tc.contentType, func(t *testing.T) {
 			schema := restoreSchema(t)
@@ -647,66 +556,11 @@ func TestHandler_RestoreRequestBody_KeepsOriginalCloser(t *testing.T) {
 	}
 }
 
-func TestHandler_RestoreRequestBody_ReusesParsedForm(t *testing.T) {
-	schema := restoreSchema(t)
-	req := httptest.NewRequest("POST", "/graphql", strings.NewReader(`query=%7B+a+%7D`))
-	req.Header.Set("Content-Type", handler.ContentTypeFormURLEncoded)
-	if err := req.ParseForm(); err != nil {
-		t.Fatal(err)
-	}
-
-	h := handler.New(&handler.Config{Schema: &schema, RestoreRequestBody: true})
-	result, resp := executeTest(t, h, req)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("unexpected server response %v", resp.Code)
-	}
-	if len(result.Errors) != 0 || !reflect.DeepEqual(result.Data, map[string]interface{}{"a": "x"}) {
-		t.Fatalf("query from the already parsed form was not executed: %+v", result)
-	}
-}
-
-func TestHandler_RestoreRequestBody_PopulatesForm(t *testing.T) {
-	schema := restoreSchema(t)
-	req := httptest.NewRequest("POST", "/graphql?token=url&only=q", strings.NewReader(`query=%7B+a+%7D&token=body`))
-	req.Header.Set("Content-Type", handler.ContentTypeFormURLEncoded)
-
-	var token, only, postOnly string
-	var raw []byte
-	h := handler.New(&handler.Config{
-		Schema:             &schema,
-		RestoreRequestBody: true,
-		RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
-			token = r.FormValue("token")
-			only = r.FormValue("only")
-			postOnly = r.PostFormValue("only")
-			if r.PostFormValue("token") != "body" {
-				t.Errorf("PostFormValue(token) = %q, want body", r.PostFormValue("token"))
-			}
-			raw, _ = ioutil.ReadAll(r.Body)
-			return nil
-		},
-	})
-	executeTest(t, h, req)
-	if token != "body" {
-		t.Errorf("FormValue(token) = %q, want body (body takes precedence over URL)", token)
-	}
-	if only != "q" {
-		t.Errorf("FormValue(only) = %q, want q from the URL", only)
-	}
-	if postOnly != "" {
-		t.Errorf("PostFormValue(only) = %q, want empty", postOnly)
-	}
-	if string(raw) != `query=%7B+a+%7D&token=body` {
-		t.Errorf("restored body = %q", raw)
-	}
-}
-
 func TestHandler_RestoreRequestBody_ReplaysReadError(t *testing.T) {
 	const limit = 16
 	for _, tc := range []struct{ contentType, prefix string }{
 		{handler.ContentTypeJSON, `{"query":"{ a }","pad":"`},
 		{handler.ContentTypeGraphQL, `{ a } #`},
-		{handler.ContentTypeFormURLEncoded, `query=%7B+a+%7D&pad=`},
 	} {
 		for _, over := range []bool{false, true} {
 			name := tc.contentType + "/within_limit"
@@ -731,7 +585,7 @@ func TestHandler_RestoreRequestBody_ReplaysReadError(t *testing.T) {
 					Schema:             &schema,
 					RestoreRequestBody: true,
 					RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
-						got, readErr = ioutil.ReadAll(r.Body)
+						got, readErr = io.ReadAll(r.Body)
 						return nil
 					},
 				})

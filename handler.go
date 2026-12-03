@@ -3,10 +3,8 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"mime"
 	"net/http"
 	"net/url"
@@ -79,10 +77,6 @@ func getFromForm(values url.Values) *RequestOptions {
 	return nil
 }
 
-// maxFormSize is the limit net/http applies in ParseForm when the body is not
-// wrapped by http.MaxBytesReader.
-const maxFormSize = 10 << 20
-
 // RequestOptions Parses a http.Request into GraphQL request options struct
 func NewRequestOptions(r *http.Request) *RequestOptions {
 	return newRequestOptions(r, false)
@@ -110,7 +104,7 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 
 	switch contentType {
 	case ContentTypeGraphQL:
-		body, err := ioutil.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
 		if restoreBody {
 			r.Body = replayBody(body, err, r.Body)
 		}
@@ -121,9 +115,6 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 			Query: string(body),
 		}
 	case ContentTypeFormURLEncoded:
-		if restoreBody {
-			return formRequestOptions(r)
-		}
 		if err := r.ParseForm(); err != nil {
 			return &RequestOptions{}
 		}
@@ -138,7 +129,7 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 		fallthrough
 	default:
 		var opts RequestOptions
-		body, err := ioutil.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
 		if restoreBody {
 			r.Body = replayBody(body, err, r.Body)
 		}
@@ -155,56 +146,6 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 		}
 		return &opts
 	}
-}
-
-// formRequestOptions parses a form-urlencoded POST body and leaves r.Body
-// readable from the start. It reads the body itself instead of calling
-// ParseForm, because ParseForm would see the replacement reader and apply its
-// default size limit to a body the caller may have limited differently.
-func formRequestOptions(r *http.Request) *RequestOptions {
-	if r.PostForm != nil {
-		// Already parsed, for example by middleware; the body is consumed.
-		if reqOpt := getFromForm(r.PostForm); reqOpt != nil {
-			return reqOpt
-		}
-		return &RequestOptions{}
-	}
-	var src io.Reader = r.Body
-	limited := !strings.HasSuffix(fmt.Sprintf("%T", r.Body), "maxBytesReader")
-	if limited {
-		// Without http.MaxBytesReader, ParseForm reads at most 10 MiB.
-		src = io.LimitReader(r.Body, maxFormSize+1)
-	}
-	body, err := ioutil.ReadAll(src)
-	if limited && err == nil && len(body) > maxFormSize {
-		err = errors.New("handler: form body too large")
-		// Keep the unread rest of the body behind what was read.
-		r.Body = readCloser{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-	} else {
-		r.Body = replayBody(body, err, r.Body)
-	}
-	if err != nil {
-		return &RequestOptions{}
-	}
-	values, err := url.ParseQuery(string(body))
-	if err != nil {
-		return &RequestOptions{}
-	}
-	// Leave the request as ParseForm would, so that FormValue and
-	// PostFormValue work without reading the restored body again. As in
-	// net/http, body values come before URL values in r.Form.
-	r.PostForm = values
-	r.Form = make(url.Values, len(values))
-	for k, v := range values {
-		r.Form[k] = append([]string(nil), v...)
-	}
-	for k, v := range r.URL.Query() {
-		r.Form[k] = append(r.Form[k], v...)
-	}
-	if reqOpt := getFromForm(values); reqOpt != nil {
-		return reqOpt
-	}
-	return &RequestOptions{}
 }
 
 // replayBody returns a body that yields the bytes read so far, then the error
