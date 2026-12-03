@@ -112,7 +112,7 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 	case ContentTypeGraphQL:
 		body, err := ioutil.ReadAll(r.Body)
 		if restoreBody {
-			r.Body = readCloser{bytes.NewReader(body), r.Body}
+			r.Body = replayBody(body, err, r.Body)
 		}
 		if err != nil {
 			return &RequestOptions{}
@@ -140,7 +140,7 @@ func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 		var opts RequestOptions
 		body, err := ioutil.ReadAll(r.Body)
 		if restoreBody {
-			r.Body = readCloser{bytes.NewReader(body), r.Body}
+			r.Body = replayBody(body, err, r.Body)
 		}
 		if err != nil {
 			return &opts
@@ -181,7 +181,7 @@ func formRequestOptions(r *http.Request) *RequestOptions {
 		// Keep the unread rest of the body behind what was read.
 		r.Body = readCloser{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
 	} else {
-		r.Body = readCloser{bytes.NewReader(body), r.Body}
+		r.Body = replayBody(body, err, r.Body)
 	}
 	if err != nil {
 		return &RequestOptions{}
@@ -206,6 +206,21 @@ func formRequestOptions(r *http.Request) *RequestOptions {
 	}
 	return &RequestOptions{}
 }
+
+// replayBody returns a body that yields the bytes read so far, then the error
+// that stopped the read (for example *http.MaxBytesError), or io.EOF if there
+// was none. Closing it closes the original body.
+func replayBody(body []byte, readErr error, orig io.Closer) io.ReadCloser {
+	var rest io.Reader = bytes.NewReader(nil)
+	if readErr != nil {
+		rest = errReader{readErr}
+	}
+	return readCloser{io.MultiReader(bytes.NewReader(body), rest), orig}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 type readCloser struct {
 	io.Reader

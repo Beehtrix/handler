@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -697,5 +698,59 @@ func TestHandler_RestoreRequestBody_PopulatesForm(t *testing.T) {
 	}
 	if string(raw) != `query=%7B+a+%7D&token=body` {
 		t.Errorf("restored body = %q", raw)
+	}
+}
+
+func TestHandler_RestoreRequestBody_ReplaysReadError(t *testing.T) {
+	const limit = 16
+	for _, tc := range []struct{ contentType, prefix string }{
+		{handler.ContentTypeJSON, `{"query":"{ a }","pad":"`},
+		{handler.ContentTypeGraphQL, `{ a } #`},
+		{handler.ContentTypeFormURLEncoded, `query=%7B+a+%7D&pad=`},
+	} {
+		for _, over := range []bool{false, true} {
+			name := tc.contentType + "/within_limit"
+			body := tc.prefix
+			if over {
+				name = tc.contentType + "/over_limit"
+				body += strings.Repeat("x", 2*limit)
+			}
+			t.Run(name, func(t *testing.T) {
+				schema := restoreSchema(t)
+				max := limit
+				if !over {
+					max = len(body)
+				}
+				req := httptest.NewRequest("POST", "/graphql", strings.NewReader(body))
+				req.Header.Set("Content-Type", tc.contentType)
+				req.Body = http.MaxBytesReader(httptest.NewRecorder(), req.Body, int64(max))
+
+				var got []byte
+				var readErr error
+				h := handler.New(&handler.Config{
+					Schema:             &schema,
+					RestoreRequestBody: true,
+					RootObjectFn: func(ctx context.Context, r *http.Request) map[string]interface{} {
+						got, readErr = ioutil.ReadAll(r.Body)
+						return nil
+					},
+				})
+				executeTest(t, h, req)
+
+				if !over {
+					if readErr != nil || string(got) != body {
+						t.Fatalf("complete upload: body %q, err %v; want %q, nil", got, readErr, body)
+					}
+					return
+				}
+				var maxErr *http.MaxBytesError
+				if !errors.As(readErr, &maxErr) {
+					t.Fatalf("read error = %v, want *http.MaxBytesError", readErr)
+				}
+				if !strings.HasPrefix(body, string(got)) {
+					t.Fatalf("replayed bytes %q are not a prefix of the upload", got)
+				}
+			})
+		}
 	}
 }
