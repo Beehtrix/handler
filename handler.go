@@ -84,6 +84,8 @@ func NewRequestOptions(r *http.Request) *RequestOptions {
 
 // newRequestOptions parses r. With restoreBody set, r.Body is replaced by a
 // reader over the bytes that were consumed, so later readers see the full body.
+// This covers JSON and application/graphql bodies only: a form-urlencoded body
+// is consumed by ParseForm as before.
 func newRequestOptions(r *http.Request, restoreBody bool) *RequestOptions {
 	if reqOpt := getFromForm(r.URL.Query()); reqOpt != nil {
 		return reqOpt
@@ -362,8 +364,10 @@ type Config struct {
 	FormatErrorFn    func(err error) gqlerrors.FormattedError
 
 	// RestoreRequestBody leaves r.Body readable from the start after the
-	// handler has parsed the request, so RootObjectFn and the code around the
-	// handler can read the body. The default keeps the body consumed.
+	// handler has parsed a JSON or application/graphql request, so RootObjectFn
+	// and the code around the handler can read the body. A form-urlencoded body
+	// is still consumed by ParseForm; read its fields with r.FormValue or
+	// r.PostForm. The default keeps the body consumed.
 	RestoreRequestBody bool
 }
 
